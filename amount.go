@@ -329,10 +329,7 @@ func ParseAmount(s string) (*Amount, error) {
 
 	// Handle negative amounts in parentheses (accounting format)
 	// Also check if the original string had parentheses
-	negative := false
-	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-		negative = true
-	}
+	negative := strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")
 	if strings.HasPrefix(amountStr, "(") && strings.HasSuffix(amountStr, ")") {
 		negative = true
 		amountStr = strings.TrimPrefix(amountStr, "(")
