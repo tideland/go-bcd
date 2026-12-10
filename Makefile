@@ -23,7 +23,7 @@ COLOR_BLUE := \033[34m
 .DEFAULT_GOAL := all
 
 # Phony targets
-.PHONY: all help tidy lint build test bench coverage clean install-tools check-tools
+.PHONY: all help tidy lint build test bench coverage clean install-tools check-tools ci
 
 ## all: Run complete build process (tidy, lint, build, test)
 all: tidy lint build test
@@ -81,7 +81,7 @@ coverage:
 clean:
 	@echo "$(COLOR_YELLOW)→ Cleaning build artifacts...$(COLOR_RESET)"
 	@rm -f $(COVERAGE_FILE) $(COVERAGE_HTML)
-	@$(GO) clean -cache -testcache -modcache
+	@$(GO) clean -testcache
 	@echo "$(COLOR_GREEN)✓ Clean completed$(COLOR_RESET)"
 
 ## install-tools: Install required development tools

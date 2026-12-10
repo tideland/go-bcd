@@ -1,4 +1,4 @@
 golang.org/x/exp v0.0.0-20240325151524-a685a6edb6d8 h1:aAcj0Da7eBAtrTp03QXWvm88pSyOt+UgdZw2BFZ+lEw=
 golang.org/x/exp v0.0.0-20240325151524-a685a6edb6d8/go.mod h1:CQ1k9gNrJ50XIzaKCRR2hssIjF07kZFEiieALBM/ARQ=
-tideland.dev/go/asserts v0.3.0 h1:e76GXs+IzE74U/C4dRasMGxwIhqVbMPwqUL6hmUiBiQ=
-tideland.dev/go/asserts v0.3.0/go.mod h1:/LCqoNW6o4If6EcJD9U61xdIIsA8zv9J5kI/SmlVrMM=
+tideland.dev/go/asserts v1.0.0 h1:4FzuK0M3H9xloZnig0ZnbLlmIXcwv5GTUnY1N++J4KI=
+tideland.dev/go/asserts v1.0.0/go.mod h1:/LCqoNW6o4If6EcJD9U61xdIIsA8zv9J5kI/SmlVrMM=
