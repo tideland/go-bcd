@@ -42,7 +42,11 @@
 //	n3, err := bcd.New(123.45)                // from float64
 //	n4, err := bcd.New(int32(123))            // from int32
 //	n5, err := bcd.New(uint64(123))           // from uint64
-//	n6, err := bcd.New("1.23e-4")             // scientific notation
+//	n6, err := bcd.New("1.23e-4")             // scientific notation, exact
+//
+//	// Named types work as well
+//	type Cents int64
+//	n10, err := bcd.New(Cents(199))           // 199
 //
 //	// With options for floats
 //	n7, err := bcd.New(123.456, bcd.WithScale(2))  // 123.46
@@ -64,7 +68,8 @@
 //	diff := a.Sub(b)                         // 7.25
 //	prod := a.Mul(b)                         // 34.125
 //	quot, _ := a.Div(b, 4, bcd.RoundHalfUp) // 3.2308
-//	rem, _ := a.Mod(b)                      // 0.75
+//	iquo, _ := a.DivInt(b)                  // 3
+//	rem, _ := a.Mod(b)                      // 0.75 (sign of a, like Go's %)
 //
 // # Rounding
 //
@@ -104,6 +109,25 @@
 //	c2, _ := bcd.ParseAmount("€1.234,56")    // European format
 //	c3, _ := bcd.ParseAmount("CHF 2'500.00") // Swiss format
 //	c4, _ := bcd.ParseAmount("($50.00)")     // Negative (accounting)
+//	c5, _ := bcd.ParseAmount("1.234,56 €")   // Symbol after the number
+//	c6, _ := bcd.ParseAmount("-12.50 SEK")   // ISO code
+//
+// Symbols shared by several currencies resolve to the most common one
+// ("$" to USD, "¥" to JPY). The symbol "kr" is rejected as ambiguous, use
+// the ISO code instead. See ParseAmount for the separator rules.
+//
+// Formatting uses the currency's decimal places:
+//
+//	a := bcd.MustNewAmount("-1234567.5", "EUR")
+//	a.String()                                    // -€1234567.50
+//	a.Format(false, true)                         // -1234567.50 EUR
+//	a.FormatWithSeparators(".", ",", true, false) // -€1.234.567,50
+//
+// # Serialization
+//
+// *BCD and *Amount implement encoding.TextMarshaler and TextUnmarshaler,
+// so encoding/json stores them as exact strings ("12.34", "-12.50 EUR").
+// *BCD also implements sql.Scanner and driver.Valuer.
 //
 // # Amount Operations
 //
@@ -134,7 +158,8 @@
 //	// Results: [$33.34, $33.33, $33.33]
 //	// Total: $100.00 (exact!)
 //
-//	// Allocate by ratios
+//	// Allocate by ratios, leftover minor units go to the parts with
+//	// the largest remainders
 //	budget, _ := bcd.NewAmount("1000.00", "USD")
 //	allocated, _ := budget.Allocate([]int{3, 2, 5})  // 30%, 20%, 50%
 //	// Results: [$300.00, $200.00, $500.00]
@@ -144,6 +169,7 @@
 // The package includes built-in support for:
 //
 //   - Major fiat currencies (USD, EUR, GBP, JPY, CHF, etc.)
+//   - Currencies with three decimal places (KWD, BHD)
 //   - Cryptocurrencies (BTC, ETH with appropriate decimal places)
 //   - Precious metals (XAU, XAG, XPT, XPD)
 //
@@ -169,8 +195,7 @@
 //
 //   - ErrInvalidFormat: Invalid decimal string format
 //   - ErrDivisionByZero: Attempted division by zero
-//   - ErrOverflow: Arithmetic overflow
-//   - ErrPrecisionLoss: Loss of precision in conversion
+//   - ErrOverflow: Value doesn't fit into the target type or exponent out of range
 //   - ErrUnknownCurrency: Unknown currency code
 //   - ErrCurrencyMismatch: Operation on different currencies
 //   - ErrInvalidAmount: Invalid amount for currency operation
@@ -220,9 +245,9 @@
 // Here's a complete example showing invoice calculation with proper decimal handling:
 //
 //	// Line items - using generic API
-//	widget := bcd.MustNewCurrency("49.99", "USD")
-//	gadget := bcd.MustNewCurrency(129.95, "USD")  // from float
-//	service := bcd.MustNewCurrency(25, "USD")      // from int
+//	widget := bcd.MustNewAmount("49.99", "USD")
+//	gadget := bcd.MustNewAmount(129.95, "USD")  // from float
+//	service := bcd.MustNewAmount(25, "USD")      // from int
 //
 //	// Calculate subtotal
 //	subtotal := widget.MulInt64(5)  // 5 widgets

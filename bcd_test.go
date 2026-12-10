@@ -32,7 +32,7 @@ func TestNewBCD_String(t *testing.T) {
 		{"negative decimal only", "-.5", "-0.5", false},
 		{"large number", "999999999999999999.99", "999999999999999999.99", false},
 		{"very small", "0.000001", "0.000001", false},
-		{"empty string", "", "0", false},
+		{"empty string", "", "", true},
 		{"scientific notation", "1.23e-4", "0.000123", false},
 		{"invalid format", "12.34.56", "", true},
 		{"invalid chars", "12a34", "", true},
@@ -111,7 +111,7 @@ func TestNewBCD_Generic(t *testing.T) {
 			opts  []Option
 			want  string
 		}{
-			{"float32", float32(123.45), nil, "123.449997"}, // float32 precision
+			{"float32", float32(123.45), nil, "123.45"}, // shortest float32 representation
 			{"float64", float64(123.45), nil, "123.45"},
 			{"float with scale", 123.456789, []Option{WithScale(3)}, "123.457"},
 			{"float with rounding", 1.2345, []Option{WithScale(2), WithRounding(RoundDown)}, "1.23"},

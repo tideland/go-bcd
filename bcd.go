@@ -5,24 +5,29 @@
 // All rights reserved. Use of this source code is governed
 // by the new BSD license.
 
-// Package bcd provides a Binary Coded Decimal (BCD) implementation
-// for precise decimal arithmetic, particularly useful for financial
-// and currency calculations where floating-point errors are unacceptable.
 package bcd
 
 import (
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 // Common errors returned by the package.
 var (
-	ErrDivisionByZero = fmt.Errorf("division by zero")
-	ErrInvalidFormat  = fmt.Errorf("invalid decimal format")
-	ErrOverflow       = fmt.Errorf("numeric overflow")
-	ErrPrecisionLoss  = fmt.Errorf("precision loss")
+	ErrDivisionByZero = errors.New("division by zero")
+	ErrInvalidFormat  = errors.New("invalid decimal format")
+	ErrOverflow       = errors.New("numeric overflow")
+
+	// ErrPrecisionLoss is kept for compatibility.
+	//
+	// Deprecated: no function of the package returns this error.
+	ErrPrecisionLoss = errors.New("precision loss")
 )
 
 // RoundingMode defines how to round decimal numbers.
@@ -45,15 +50,35 @@ const (
 	RoundFloor
 )
 
+const (
+	// defaultFloatScale is the number of decimal places floats are
+	// rounded to if no WithScale option is given.
+	defaultFloatScale = 6
+
+	// maxExponent limits the exponent of scientific notation to keep
+	// inputs like "1e999999999" from allocating huge digit slices.
+	maxExponent = 4096
+
+	// maxUint64Digits is the number of decimal digits that always fit
+	// into an uint64 and allow the fast division path.
+	maxUint64Digits = 19
+)
+
 // BCD represents a decimal number using binary coded decimal encoding.
+// The zero value is a valid representation of 0. BCD values are
+// immutable, all operations return new instances.
 type BCD struct {
 	// digits stores the decimal digits in little-endian order.
-	// For example, 123.45 is stored as [5, 4, 3, 2, 1].
+	// For example, 123.45 is stored as [5, 4, 3, 2, 1]. Values
+	// created by the package never have leading (most significant)
+	// zeros, except for the single digit of zero.
 	digits []uint8
 	// scale is the number of digits after the decimal point.
-	// For 123.45, scale is 2.
+	// For 123.45, scale is 2. It may exceed len(digits), e.g.
+	// 0.001 is stored as [1] with scale 3.
 	scale int
-	// negative indicates if the number is negative.
+	// negative indicates if the number is negative. It is never
+	// set for zero.
 	negative bool
 }
 
@@ -72,68 +97,44 @@ type options struct {
 	roundingMode RoundingMode
 }
 
-// WithScale sets the scale for float conversions.
+// WithScale sets the number of decimal places floats are rounded to.
+// The default is 6, negative values are treated as 0.
 func WithScale(scale int) Option {
 	return func(o *options) {
 		o.scale = scale
 	}
 }
 
-// WithRounding sets the rounding mode.
+// WithRounding sets the rounding mode used when floats are rounded to
+// their scale. The default is RoundHalfEven.
 func WithRounding(mode RoundingMode) Option {
 	return func(o *options) {
 		o.roundingMode = mode
 	}
 }
 
-// New creates a BCD from any numeric type.
-func New[T Numeric](value T, opts ...Option) (*BCD, error) {
-	options := &options{
-		scale:        6, // default scale for floats
+// newOptions applies the given options on top of the defaults.
+func newOptions(scale int, opts []Option) options {
+	o := options{
+		scale:        scale,
 		roundingMode: RoundHalfEven,
 	}
 	for _, opt := range opts {
-		opt(options)
+		if opt != nil {
+			opt(&o)
+		}
 	}
+	o.scale = max(o.scale, 0)
+	return o
+}
 
-	// Use type switch on the underlying value
-	var v any = value
-	switch val := v.(type) {
-	case string:
-		return parseString(val)
-	case int:
-		return fromInt64(int64(val)), nil
-	case int8:
-		return fromInt64(int64(val)), nil
-	case int16:
-		return fromInt64(int64(val)), nil
-	case int32:
-		return fromInt64(int64(val)), nil
-	case int64:
-		return fromInt64(val), nil
-	case uint:
-		if val > math.MaxInt64 {
-			return nil, ErrOverflow
-		}
-		return fromInt64(int64(val)), nil
-	case uint8:
-		return fromInt64(int64(val)), nil
-	case uint16:
-		return fromInt64(int64(val)), nil
-	case uint32:
-		return fromInt64(int64(val)), nil
-	case uint64:
-		if val > math.MaxInt64 {
-			return nil, ErrOverflow
-		}
-		return fromInt64(int64(val)), nil
-	case float32:
-		return fromFloat64(float64(val), options.scale)
-	case float64:
-		return fromFloat64(val, options.scale)
-	default:
-		return nil, fmt.Errorf("%w: unsupported type %T", ErrInvalidFormat, value)
-	}
+// New creates a BCD from any numeric type or decimal string. Named
+// types like "type Cents int" are supported too. Strings are parsed
+// exactly, also in scientific notation. Floats are converted from their
+// shortest exact representation and rounded to the scale set by
+// WithScale using the mode set by WithRounding.
+func New[T Numeric](value T, opts ...Option) (*BCD, error) {
+	return fromValue(value, newOptions(defaultFloatScale, opts))
 }
 
 // Must creates a BCD and panics on error.
@@ -148,156 +149,135 @@ func Must[T Numeric](value T, opts ...Option) *BCD {
 
 // Zero returns a BCD representing zero.
 func Zero() *BCD {
-	return &BCD{digits: []uint8{0}, scale: 0, negative: false}
+	return &BCD{digits: []uint8{0}}
 }
 
-// parseString parses a decimal string into a BCD.
+// fromValue converts any value whose underlying kind is a string,
+// an integer, or a float.
+func fromValue(value any, o options) (*BCD, error) {
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.String:
+		return parseString(rv.String())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return fromInt64(rv.Int()), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return fromUint64(rv.Uint()), nil
+	case reflect.Float32:
+		return fromFloat(rv.Float(), 32, o.scale, o.roundingMode)
+	case reflect.Float64:
+		return fromFloat(rv.Float(), 64, o.scale, o.roundingMode)
+	default:
+		return nil, fmt.Errorf("%w: unsupported type %T", ErrInvalidFormat, value)
+	}
+}
+
+// parseString parses a decimal string like "-123.45" or "1.5e-3"
+// into a BCD. Trailing fractional zeros are removed.
 func parseString(s string) (*BCD, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return Zero(), nil
+	invalid := func() error {
+		return fmt.Errorf("%w: %q", ErrInvalidFormat, s)
 	}
+	str := strings.TrimSpace(s)
 
-	// Handle scientific notation
-	if strings.ContainsAny(s, "eE") {
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidFormat, err)
-		}
-
-		// Determine appropriate scale
-		// For very small numbers, we need to ensure enough decimal places
-		absF := math.Abs(f)
-		scale := 6 // default
-
-		if absF < 1 && absF > 0 {
-			// For small numbers, determine scale based on the first significant digit
-			scale = 0
-			temp := absF
-			for temp < 1 {
-				temp *= 10
-				scale++
-			}
-			// Add a few more digits for precision
-			scale += 6
-		}
-
-		// Also check if the original string had decimal places specified
-		if dotIdx := strings.Index(s, "."); dotIdx >= 0 {
-			eIdx := strings.IndexAny(s, "eE")
-			if eIdx < 0 {
-				eIdx = len(s)
-			}
-			specifiedScale := eIdx - dotIdx - 1
-			if specifiedScale > scale {
-				scale = specifiedScale
-			}
-		}
-
-		return fromFloat64(f, scale)
-	}
-
-	// Handle sign
+	// Sign.
 	negative := false
-	if strings.HasPrefix(s, "-") {
-		negative = true
-		s = s[1:]
-	} else if strings.HasPrefix(s, "+") {
-		s = s[1:]
+	if str != "" && (str[0] == '-' || str[0] == '+') {
+		negative = str[0] == '-'
+		str = str[1:]
 	}
 
-	// Validate format
-	parts := strings.Split(s, ".")
-	if len(parts) > 2 {
-		return nil, ErrInvalidFormat
-	}
-
-	// Process integer part
-	intPart := strings.TrimLeft(parts[0], "0")
-	if intPart == "" {
-		intPart = "0"
-	}
-
-	// Process decimal part
-	var decPart string
-	scale := 0
-	if len(parts) == 2 {
-		decPart = strings.TrimRight(parts[1], "0")
-		scale = len(decPart)
-	}
-
-	// Validate digits
-	allDigits := intPart + decPart
-	for _, r := range allDigits {
-		if r < '0' || r > '9' {
-			return nil, ErrInvalidFormat
+	// Exponent.
+	exponent := 0
+	if idx := strings.IndexAny(str, "eE"); idx >= 0 {
+		e, err := strconv.Atoi(str[idx+1:])
+		if err != nil {
+			return nil, invalid()
 		}
+		if e > maxExponent || e < -maxExponent {
+			return nil, fmt.Errorf("%w: exponent of %q out of range", ErrOverflow, s)
+		}
+		exponent = e
+		str = str[:idx]
 	}
 
-	// Create digit array (little-endian)
-	if allDigits == "" || allDigits == "0" {
-		return Zero(), nil
+	// Mantissa.
+	intPart, fracPart, _ := strings.Cut(str, ".")
+	all := intPart + fracPart
+	if all == "" {
+		return nil, invalid()
+	}
+	digits := make([]uint8, len(all))
+	for i := range len(all) {
+		c := all[len(all)-1-i]
+		if c < '0' || c > '9' {
+			return nil, invalid()
+		}
+		digits[i] = c - '0'
 	}
 
-	digits := make([]uint8, len(allDigits))
-	for i := range len(allDigits) {
-		digits[i] = uint8(allDigits[len(allDigits)-1-i] - '0')
+	scale := len(fracPart) - exponent
+	if scale < 0 {
+		digits = shiftDigits(digits, -scale)
+		scale = 0
 	}
-
-	// Remove leading zeros
-	for len(digits) > 1 && digits[len(digits)-1] == 0 {
-		digits = digits[:len(digits)-1]
-	}
-
-	return &BCD{
-		digits:   digits,
-		scale:    scale,
-		negative: negative && !isZero(digits),
-	}, nil
+	digits, scale = stripFractionZeros(digits, scale)
+	return newBCD(digits, scale, negative), nil
 }
 
 // fromInt64 creates a BCD from an int64.
 func fromInt64(n int64) *BCD {
-	if n == 0 {
-		return Zero()
+	u := uint64(n)
+	if n < 0 {
+		// Two's complement negation also works for math.MinInt64.
+		u = -u
 	}
+	b := fromUint64(u)
+	b.negative = n < 0
+	return b
+}
 
-	negative := n < 0
-	if negative {
-		n = -n
+// fromUint64 creates a BCD from an uint64.
+func fromUint64(u uint64) *BCD {
+	return &BCD{digits: uint64ToDigits(u)}
+}
+
+// fromFloat creates a BCD from a float with the given bit size. It
+// starts with the shortest decimal representation that converts back
+// to the same float. A non-negative scale rounds the result.
+func fromFloat(f float64, bitSize, scale int, mode RoundingMode) (*BCD, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidFormat, f)
 	}
-
-	var digits []uint8
-	for n > 0 {
-		digits = append(digits, uint8(n%10))
-		n /= 10
+	b, err := parseString(strconv.FormatFloat(f, 'f', -1, bitSize))
+	if err != nil {
+		return nil, err
 	}
+	if scale >= 0 {
+		b = b.Round(scale, mode).Normalize()
+	}
+	return b, nil
+}
 
+// newBCD creates a BCD in canonical form: no leading zeros, at least
+// one digit, and zero is never negative. It takes ownership of digits.
+func newBCD(digits []uint8, scale int, negative bool) *BCD {
+	digits = trimDigits(digits)
+	if len(digits) == 0 {
+		digits = []uint8{0}
+		negative = false
+	}
 	return &BCD{
 		digits:   digits,
-		scale:    0,
+		scale:    scale,
 		negative: negative,
 	}
 }
 
-// fromFloat64 creates a BCD from a float64 with specified scale.
-func fromFloat64(f float64, scale int) (*BCD, error) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return nil, ErrInvalidFormat
-	}
-
-	// Convert to string with proper precision
-	format := fmt.Sprintf("%%.%df", scale)
-	s := fmt.Sprintf(format, f)
-	return parseString(s)
-}
-
 // Copy creates a deep copy of the BCD.
 func (b *BCD) Copy() *BCD {
-	digits := make([]uint8, len(b.digits))
-	copy(digits, b.digits)
 	return &BCD{
-		digits:   digits,
+		digits:   slices.Clone(b.digits),
 		scale:    b.scale,
 		negative: b.negative,
 	}
@@ -305,53 +285,39 @@ func (b *BCD) Copy() *BCD {
 
 // String returns the string representation of the BCD.
 func (b *BCD) String() string {
-	if len(b.digits) == 0 || (len(b.digits) == 1 && b.digits[0] == 0) {
+	if b.IsZero() {
 		return "0"
 	}
 
-	// Convert digits to string (remember they're in little-endian)
 	var sb strings.Builder
-
-	// Pre-allocate capacity
-	capacity := len(b.digits) + 1 // digits + possible decimal point
-	if b.negative {
-		capacity++
-	}
-	sb.Grow(capacity)
+	sb.Grow(len(b.digits) + b.scale + 3)
 
 	if b.negative {
 		sb.WriteByte('-')
 	}
 
-	// Determine where to place the decimal point
-	intDigits := len(b.digits) - b.scale
-
-	if intDigits <= 0 {
-		// Number is less than 1
+	n := len(b.digits)
+	if n <= b.scale {
+		// Number is less than 1.
 		sb.WriteString("0.")
-		// Add leading zeros
-		for range -intDigits {
+		for range b.scale - n {
 			sb.WriteByte('0')
 		}
-		// Add the digits
-		for i := len(b.digits) - 1; i >= 0; i-- {
+		for i := n - 1; i >= 0; i-- {
 			sb.WriteByte(b.digits[i] + '0')
 		}
-	} else {
-		// Add integer part
-		for i := len(b.digits) - 1; i >= b.scale; i-- {
-			sb.WriteByte(b.digits[i] + '0')
-		}
-
-		if b.scale > 0 {
-			// Add decimal point and fractional part
-			sb.WriteByte('.')
-			for i := b.scale - 1; i >= 0; i-- {
-				sb.WriteByte(b.digits[i] + '0')
-			}
-		}
+		return sb.String()
 	}
 
+	for i := n - 1; i >= b.scale; i-- {
+		sb.WriteByte(b.digits[i] + '0')
+	}
+	if b.scale > 0 {
+		sb.WriteByte('.')
+		for i := b.scale - 1; i >= 0; i-- {
+			sb.WriteByte(b.digits[i] + '0')
+		}
+	}
 	return sb.String()
 }
 
@@ -377,64 +343,24 @@ func (b *BCD) Scale() int {
 
 // Precision returns the total number of significant digits.
 func (b *BCD) Precision() int {
-	// Remove trailing zeros from fractional part for precision calculation
-	digits := b.digits
-	scale := b.scale
-
-	for len(digits) > 0 && scale > 0 && digits[0] == 0 {
-		digits = digits[1:]
-		scale--
-	}
-
-	return len(digits)
+	digits, _ := stripFractionZeros(trimDigits(b.digits), b.scale)
+	return max(len(digits), 1)
 }
 
 // Abs returns the absolute value of the BCD.
 func (b *BCD) Abs() *BCD {
-	c := b.Copy()
-	c.negative = false
-	return c
+	return newBCD(slices.Clone(b.digits), b.scale, false)
 }
 
 // Neg returns the negation of the BCD.
 func (b *BCD) Neg() *BCD {
-	if b.IsZero() {
-		return b.Copy()
-	}
-	c := b.Copy()
-	c.negative = !c.negative
-	return c
+	return newBCD(slices.Clone(b.digits), b.scale, !b.negative)
 }
 
 // Normalize removes trailing zeros after the decimal point.
 func (b *BCD) Normalize() *BCD {
-	if b.scale == 0 || b.IsZero() {
-		return b.Copy()
-	}
-
-	c := b.Copy()
-
-	// Count trailing zeros
-	trailingZeros := 0
-	for i := 0; i < c.scale && i < len(c.digits) && c.digits[i] == 0; i++ {
-		trailingZeros++
-	}
-
-	if trailingZeros > 0 {
-		// Remove trailing zeros
-		c.digits = c.digits[trailingZeros:]
-		c.scale -= trailingZeros
-
-		// If all fractional digits were zeros, set scale to 0
-		if c.scale == 0 || len(c.digits) == 0 {
-			c.scale = 0
-			if len(c.digits) == 0 {
-				c.digits = []uint8{0}
-			}
-		}
-	}
-
-	return c
+	digits, scale := stripFractionZeros(slices.Clone(b.digits), b.scale)
+	return newBCD(digits, scale, b.negative)
 }
 
 // Cmp compares two BCDs and returns:
@@ -443,19 +369,15 @@ func (b *BCD) Normalize() *BCD {
 //	 0 if b == other
 //	 1 if b > other
 func (b *BCD) Cmp(other *BCD) int {
-	// Handle signs
-	if b.negative && !other.negative {
+	bNeg, oNeg := b.IsNegative(), other.IsNegative()
+	switch {
+	case bNeg && !oNeg:
 		return -1
-	}
-	if !b.negative && other.negative {
+	case !bNeg && oNeg:
 		return 1
 	}
-
-	// Same sign, compare magnitudes
 	result := compareMagnitudes(b, other)
-
-	// If both negative, reverse the result
-	if b.negative {
+	if bNeg {
 		return -result
 	}
 	return result
@@ -488,32 +410,19 @@ func (b *BCD) GreaterOrEqual(other *BCD) bool {
 
 // Add returns b + other.
 func (b *BCD) Add(other *BCD) *BCD {
-	// Handle same sign
-	if b.negative == other.negative {
-		aligned1, aligned2 := alignDecimals(b, other)
-		sum := addMagnitudes(aligned1, aligned2)
-		sum.negative = b.negative
-		return sum
-	}
+	scale := max(b.scale, other.scale)
+	x := shiftDigits(b.digits, scale-b.scale)
+	y := shiftDigits(other.digits, scale-other.scale)
+	bNeg, oNeg := b.IsNegative(), other.IsNegative()
 
-	// Different signs: this is subtraction
-	cmp := compareMagnitudes(b, other)
-	if cmp == 0 {
-		return Zero()
+	if bNeg == oNeg {
+		return newBCD(addDigits(x, y), scale, bNeg)
 	}
-
-	aligned1, aligned2 := alignDecimals(b, other)
-	if cmp > 0 {
-		// |b| > |other|
-		diff := subtractMagnitudes(aligned1, aligned2)
-		diff.negative = b.negative
-		return diff
-	} else {
-		// |b| < |other|
-		diff := subtractMagnitudes(aligned2, aligned1)
-		diff.negative = other.negative
-		return diff
+	// Different signs: subtract the smaller magnitude from the larger.
+	if compareDigits(x, y) >= 0 {
+		return newBCD(subDigits(x, y), scale, bNeg)
 	}
+	return newBCD(subDigits(y, x), scale, oNeg)
 }
 
 // Sub returns b - other.
@@ -526,220 +435,226 @@ func (b *BCD) Mul(other *BCD) *BCD {
 	if b.IsZero() || other.IsZero() {
 		return Zero()
 	}
-
-	// Multiply digits
-	resultDigits := make([]uint8, len(b.digits)+len(other.digits))
-
-	for i := range b.digits {
-		carry := uint8(0)
-		for j := range other.digits {
-			prod := b.digits[i]*other.digits[j] + resultDigits[i+j] + carry
-			resultDigits[i+j] = prod % 10
-			carry = prod / 10
-		}
-		if carry > 0 {
-			resultDigits[i+len(other.digits)] = carry
-		}
-	}
-
-	// Remove leading zeros
-	for len(resultDigits) > 1 && resultDigits[len(resultDigits)-1] == 0 {
-		resultDigits = resultDigits[:len(resultDigits)-1]
-	}
-
-	return &BCD{
-		digits:   resultDigits,
-		scale:    b.scale + other.scale,
-		negative: b.negative != other.negative,
-	}
+	return newBCD(
+		mulDigits(b.digits, other.digits),
+		b.scale+other.scale,
+		b.IsNegative() != other.IsNegative(),
+	)
 }
 
-// Div returns b / other with the specified scale and rounding mode.
+// Div returns b / other with the specified number of decimal places,
+// rounded with the given mode. The result has exactly that scale.
+// Negative scales are treated as 0.
 func (b *BCD) Div(other *BCD, scale int, mode RoundingMode) (*BCD, error) {
 	if other.IsZero() {
 		return nil, ErrDivisionByZero
 	}
+	scale = max(scale, 0)
+	negative := b.IsNegative() != other.IsNegative()
 
-	if b.IsZero() {
-		return Zero(), nil
+	// b / other = (B / 10^bs) / (O / 10^os), so the result scaled by
+	// 10^scale is B * 10^(os + scale - bs) / O.
+	num, den := b.digits, other.digits
+	if k := other.scale + scale - b.scale; k >= 0 {
+		num = shiftDigits(num, k)
+	} else {
+		den = shiftDigits(den, -k)
 	}
+	quotient, remainder := divDigits(num, den)
 
-	// Perform division with extra precision for rounding
-	quotient, _ := divideWithRemainder(b, other, scale+1)
-
-	// Apply rounding
-	quotient.negative = b.negative != other.negative
-	quotient = quotient.Round(scale, mode)
-
-	return quotient, nil
+	if shouldRoundUp(classifyRemainder(remainder, den), quotient[0]%2 == 1, mode, negative) {
+		quotient = addDigits(quotient, []uint8{1})
+	}
+	return newBCD(quotient, scale, negative), nil
 }
 
-// DivInt returns the integer quotient b / other.
+// DivInt returns the integer quotient b / other, truncated towards zero.
 func (b *BCD) DivInt(other *BCD) (*BCD, error) {
-	if other.IsZero() {
-		return nil, ErrDivisionByZero
-	}
-
-	if b.IsZero() {
-		return Zero(), nil
-	}
-
-	quotient, _ := divideWithRemainder(b, other, 0)
-	quotient.negative = b.negative != other.negative
-
-	// Truncate to integer
-	if quotient.scale > 0 {
-		// Remove fractional digits
-		if quotient.scale >= len(quotient.digits) {
-			return Zero(), nil
-		}
-		quotient.digits = quotient.digits[quotient.scale:]
-		quotient.scale = 0
-	}
-
-	return quotient, nil
+	return b.Div(other, 0, RoundDown)
 }
 
-// Mod returns b % other.
+// Mod returns the remainder b - other * DivInt(b, other). Like Go's
+// % operator the result has the sign of b.
 func (b *BCD) Mod(other *BCD) (*BCD, error) {
-	if other.IsZero() {
-		return nil, ErrDivisionByZero
+	quotient, err := b.DivInt(other)
+	if err != nil {
+		return nil, err
 	}
-
-	if b.IsZero() {
-		return Zero(), nil
-	}
-
-	_, remainder := divideWithRemainder(b, other, 0)
-	remainder.negative = b.negative
-
-	return remainder, nil
+	return b.Sub(quotient.Mul(other)), nil
 }
 
-// Round rounds the BCD to the specified number of decimal places using the given mode.
+// Round rounds the BCD to the specified number of decimal places using
+// the given mode. Negative places are treated as 0. Values that
+// already have fewer decimal places are returned unchanged.
 func (b *BCD) Round(places int, mode RoundingMode) *BCD {
-	if places < 0 {
-		places = 0
-	}
-
-	// Already at desired precision
+	places = max(places, 0)
 	if b.scale <= places {
 		return b.Copy()
 	}
 
-	// Calculate how many digits to remove
-	removeCount := b.scale - places
-	if removeCount >= len(b.digits) {
-		// All digits would be removed
-		if b.IsZero() {
-			return Zero()
-		}
-		// Round 0.00...xyz to 0 or ±1
-		if shouldRoundUp(b.digits[len(b.digits)-1], 0, false, mode, b.negative) {
-			result := &BCD{
-				digits:   []uint8{1},
-				scale:    places,
-				negative: b.negative,
-			}
-			if places == 0 {
-				result.scale = 0
-			} else {
-				// Need to add zeros
-				zeros := make([]uint8, places-1)
-				result.digits = append(zeros, 1)
-			}
-			return result
-		}
-		return Zero()
+	remove := b.scale - places
+	digits := b.digits
+	if len(digits) <= remove {
+		// Pad with leading zeros so that at least one digit is kept.
+		padded := make([]uint8, remove+1)
+		copy(padded, digits)
+		digits = padded
 	}
 
-	// Copy digits we're keeping
-	newDigits := make([]uint8, len(b.digits)-removeCount)
-	copy(newDigits, b.digits[removeCount:])
+	roundDigit := digits[remove-1]
+	sticky := !isZero(digits[:remove-1])
+	kept := slices.Clone(digits[remove:])
 
-	// Check if we need to round up
-	roundDigit := b.digits[removeCount-1]
-	var nextDigit uint8
-	if removeCount >= 2 {
-		nextDigit = b.digits[removeCount-2]
+	if shouldRoundUp(classifyDigits(roundDigit, sticky), kept[0]%2 == 1, mode, b.IsNegative()) {
+		kept = addDigits(kept, []uint8{1})
 	}
-	isEven := newDigits[0]%2 == 0
-
-	if shouldRoundUp(roundDigit, nextDigit, isEven, mode, b.negative) {
-		// Add 1 to the result
-		carry := uint8(1)
-		for i := 0; i < len(newDigits) && carry > 0; i++ {
-			sum := newDigits[i] + carry
-			newDigits[i] = sum % 10
-			carry = sum / 10
-		}
-		if carry > 0 {
-			newDigits = append(newDigits, carry)
-		}
-	}
-
-	// Remove trailing zeros if scale becomes 0
-	if places == 0 {
-		for len(newDigits) > 1 && newDigits[0] == 0 {
-			newDigits = newDigits[1:]
-		}
-	}
-
-	return &BCD{
-		digits:   newDigits,
-		scale:    places,
-		negative: b.negative,
-	}
+	return newBCD(kept, places, b.negative)
 }
 
-// ToInt64 converts the BCD to int64, returning an error if the value doesn't fit.
+// ToInt64 converts the BCD to int64, truncating towards zero. It
+// returns ErrOverflow if the value doesn't fit.
 func (b *BCD) ToInt64() (int64, error) {
-	// Truncate to integer (round towards zero)
-	rounded := b.Round(0, RoundDown)
-
-	// Check if it's zero
-	if rounded.IsZero() {
-		return 0, nil
+	n, err := strconv.ParseInt(b.Round(0, RoundDown).String(), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s does not fit into int64", ErrOverflow, b)
 	}
-
-	// Convert digits to int64
-	var result int64
-	multiplier := int64(1)
-
-	for _, digit := range rounded.digits {
-		digitValue := int64(digit) * multiplier
-
-		// Check for overflow
-		if multiplier > math.MaxInt64/10 {
-			return 0, ErrOverflow
-		}
-
-		newResult := result + digitValue
-		if (result > 0 && newResult < result) || (result < 0 && newResult > result) {
-			return 0, ErrOverflow
-		}
-
-		result = newResult
-		multiplier *= 10
-	}
-
-	if b.negative {
-		result = -result
-		if result > 0 {
-			return 0, ErrOverflow
-		}
-	}
-
-	return result, nil
+	return n, nil
 }
 
-// ToFloat64 converts the BCD to float64.
+// ToFloat64 converts the BCD to the nearest float64.
 func (b *BCD) ToFloat64() float64 {
 	f, _ := strconv.ParseFloat(b.String(), 64)
 	return f
 }
 
-// Helper functions
+// MarshalText implements encoding.TextMarshaler. Together with
+// UnmarshalText it lets encoding/json use the exact decimal string.
+func (b *BCD) MarshalText() ([]byte, error) {
+	return []byte(b.String()), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (b *BCD) UnmarshalText(text []byte) error {
+	v, err := parseString(string(text))
+	if err != nil {
+		return err
+	}
+	*b = *v
+	return nil
+}
+
+// Value implements driver.Valuer, storing the BCD as decimal string.
+func (b *BCD) Value() (driver.Value, error) {
+	return b.String(), nil
+}
+
+// Scan implements sql.Scanner for string, []byte, int64, and float64
+// database values.
+func (b *BCD) Scan(src any) error {
+	switch v := src.(type) {
+	case string:
+		return b.UnmarshalText([]byte(v))
+	case []byte:
+		return b.UnmarshalText(v)
+	case int64:
+		*b = *fromInt64(v)
+		return nil
+	case float64:
+		f, err := fromFloat(v, 64, -1, RoundHalfEven)
+		if err != nil {
+			return err
+		}
+		*b = *f
+		return nil
+	default:
+		return fmt.Errorf("%w: cannot scan %T", ErrInvalidFormat, src)
+	}
+}
+
+// shift returns b * 10^n. Negative n divide exactly by raising the scale.
+func (b *BCD) shift(n int) *BCD {
+	scale := b.scale - n
+	if scale < 0 {
+		return newBCD(shiftDigits(b.digits, -scale), 0, b.negative)
+	}
+	return newBCD(slices.Clone(b.digits), scale, b.negative)
+}
+
+// fixedParts returns the absolute integer and fraction digits of b
+// rounded to exactly places decimal places.
+func (b *BCD) fixedParts(places int, mode RoundingMode) (string, string) {
+	intPart, fracPart, _ := strings.Cut(b.Round(places, mode).Abs().String(), ".")
+	return intPart, fracPart + strings.Repeat("0", places-len(fracPart))
+}
+
+// Rounding helpers
+
+// fraction classifies the discarded part of a value during rounding.
+type fraction int
+
+const (
+	fracZero fraction = iota
+	fracBelowHalf
+	fracHalf
+	fracAboveHalf
+)
+
+// classifyDigits classifies a discarded fraction by its first digit
+// and whether any of the following digits is non-zero.
+func classifyDigits(first uint8, sticky bool) fraction {
+	switch {
+	case first == 0 && !sticky:
+		return fracZero
+	case first < 5:
+		return fracBelowHalf
+	case first == 5 && !sticky:
+		return fracHalf
+	default:
+		return fracAboveHalf
+	}
+}
+
+// classifyRemainder classifies the fraction remainder / divisor.
+func classifyRemainder(remainder, divisor []uint8) fraction {
+	if isZero(remainder) {
+		return fracZero
+	}
+	switch compareDigits(addDigits(remainder, remainder), divisor) {
+	case -1:
+		return fracBelowHalf
+	case 0:
+		return fracHalf
+	default:
+		return fracAboveHalf
+	}
+}
+
+// shouldRoundUp determines if rounding should increase the magnitude.
+func shouldRoundUp(frac fraction, odd bool, mode RoundingMode, negative bool) bool {
+	if frac == fracZero {
+		return false
+	}
+	switch mode {
+	case RoundUp:
+		return true
+	case RoundHalfUp:
+		return frac >= fracHalf
+	case RoundHalfDown:
+		return frac == fracAboveHalf
+	case RoundHalfEven:
+		return frac == fracAboveHalf || (frac == fracHalf && odd)
+	case RoundCeiling:
+		return !negative
+	case RoundFloor:
+		return negative
+	default:
+		// RoundDown and unknown modes truncate.
+		return false
+	}
+}
+
+// Digit helpers. They work on little-endian digit slices representing
+// non-negative integers and never modify their arguments.
 
 // isZero checks if all digits are zero.
 func isZero(digits []uint8) bool {
@@ -751,344 +666,176 @@ func isZero(digits []uint8) bool {
 	return true
 }
 
-// compareMagnitudes compares the absolute values of two BCDs.
-func compareMagnitudes(a, b *BCD) int {
-	// Align decimals for comparison
-	aligned1, aligned2 := alignDecimals(a, b)
-
-	// Compare lengths
-	if len(aligned1.digits) > len(aligned2.digits) {
-		return 1
+// trimDigits removes leading zeros. Zero results in an empty slice.
+func trimDigits(digits []uint8) []uint8 {
+	n := len(digits)
+	for n > 0 && digits[n-1] == 0 {
+		n--
 	}
-	if len(aligned1.digits) < len(aligned2.digits) {
-		return -1
-	}
+	return digits[:n]
+}
 
-	// Same length, compare digits from most significant
-	for i := len(aligned1.digits) - 1; i >= 0; i-- {
-		if aligned1.digits[i] > aligned2.digits[i] {
+// stripFractionZeros removes up to scale trailing fractional zeros.
+func stripFractionZeros(digits []uint8, scale int) ([]uint8, int) {
+	if isZero(digits) {
+		return []uint8{0}, 0
+	}
+	i := 0
+	for i < scale && digits[i] == 0 {
+		i++
+	}
+	return digits[i:], scale - i
+}
+
+// shiftDigits returns a copy of digits multiplied by 10^n.
+func shiftDigits(digits []uint8, n int) []uint8 {
+	shifted := make([]uint8, n+len(digits))
+	copy(shifted[n:], digits)
+	return shifted
+}
+
+// compareDigits compares two magnitudes.
+func compareDigits(x, y []uint8) int {
+	x, y = trimDigits(x), trimDigits(y)
+	if len(x) != len(y) {
+		if len(x) > len(y) {
 			return 1
 		}
-		if aligned1.digits[i] < aligned2.digits[i] {
+		return -1
+	}
+	for i := len(x) - 1; i >= 0; i-- {
+		switch {
+		case x[i] > y[i]:
+			return 1
+		case x[i] < y[i]:
 			return -1
 		}
 	}
-
 	return 0
 }
 
-// alignDecimals aligns two BCDs to have the same scale.
-func alignDecimals(a, b *BCD) (*BCD, *BCD) {
-	if a.scale == b.scale {
-		return a.Copy(), b.Copy()
-	}
-
-	aCopy := a.Copy()
-	bCopy := b.Copy()
-
-	if a.scale < b.scale {
-		// Add zeros to a
-		diff := b.scale - a.scale
-		zeros := make([]uint8, diff)
-		aCopy.digits = append(zeros, aCopy.digits...)
-		aCopy.scale = b.scale
-	} else {
-		// Add zeros to b
-		diff := a.scale - b.scale
-		zeros := make([]uint8, diff)
-		bCopy.digits = append(zeros, bCopy.digits...)
-		bCopy.scale = a.scale
-	}
-
-	return aCopy, bCopy
+// compareMagnitudes compares the absolute values of two BCDs.
+func compareMagnitudes(a, b *BCD) int {
+	scale := max(a.scale, b.scale)
+	return compareDigits(shiftDigits(a.digits, scale-a.scale), shiftDigits(b.digits, scale-b.scale))
 }
 
-// addMagnitudes adds two positive BCDs with the same scale.
-func addMagnitudes(a, b *BCD) *BCD {
-	maxLen := max(len(b.digits), len(a.digits))
-
-	result := make([]uint8, maxLen+1)
-	carry := uint8(0)
-
-	for i := 0; i < maxLen || carry > 0; i++ {
-		sum := carry
-		if i < len(a.digits) {
-			sum += a.digits[i]
+// addDigits returns x + y.
+func addDigits(x, y []uint8) []uint8 {
+	n := max(len(x), len(y))
+	sum := make([]uint8, n+1)
+	var carry uint8
+	for i := range n {
+		s := carry
+		if i < len(x) {
+			s += x[i]
 		}
-		if i < len(b.digits) {
-			sum += b.digits[i]
+		if i < len(y) {
+			s += y[i]
 		}
-
-		result[i] = sum % 10
-		carry = sum / 10
+		sum[i] = s % 10
+		carry = s / 10
 	}
-
-	// Remove leading zeros
-	for len(result) > 1 && result[len(result)-1] == 0 {
-		result = result[:len(result)-1]
-	}
-
-	return &BCD{
-		digits: result,
-		scale:  a.scale,
-	}
+	sum[n] = carry
+	return trimDigits(sum)
 }
 
-// subtractMagnitudes subtracts b from a (assumes a >= b).
-func subtractMagnitudes(a, b *BCD) *BCD {
-	result := make([]uint8, len(a.digits))
-	borrow := uint8(0)
-
-	for i := range a.digits {
-		diff := int8(a.digits[i]) - int8(borrow)
-		if i < len(b.digits) {
-			diff -= int8(b.digits[i])
+// subDigits returns x - y, x must be greater than or equal to y.
+func subDigits(x, y []uint8) []uint8 {
+	diff := make([]uint8, len(x))
+	var borrow int8
+	for i := range x {
+		d := int8(x[i]) - borrow
+		if i < len(y) {
+			d -= int8(y[i])
 		}
-
-		if diff < 0 {
-			diff += 10
+		borrow = 0
+		if d < 0 {
+			d += 10
 			borrow = 1
-		} else {
-			borrow = 0
 		}
-
-		result[i] = uint8(diff)
+		diff[i] = uint8(d)
 	}
-
-	// Remove leading zeros
-	for len(result) > 1 && result[len(result)-1] == 0 {
-		result = result[:len(result)-1]
-	}
-
-	return &BCD{
-		digits: result,
-		scale:  a.scale,
-	}
+	return trimDigits(diff)
 }
 
-// shouldRoundUp determines if rounding should increase the magnitude.
-func shouldRoundUp(digit, nextDigit uint8, isEven bool, mode RoundingMode, negative bool) bool {
-	switch mode {
-	case RoundDown:
-		return false
-	case RoundUp:
-		return digit > 0 || nextDigit > 0
-	case RoundHalfUp:
-		return digit >= 5
-	case RoundHalfDown:
-		return digit > 5 || (digit == 5 && nextDigit > 0)
-	case RoundHalfEven:
-		if digit > 5 || (digit == 5 && nextDigit > 0) {
-			return true
+// mulDigits returns x * y using schoolbook multiplication.
+func mulDigits(x, y []uint8) []uint8 {
+	product := make([]uint8, len(x)+len(y)+1)
+	for i, xd := range x {
+		if xd == 0 {
+			continue
 		}
-		if digit == 5 && nextDigit == 0 {
-			return !isEven
+		var carry uint8
+		for j, yd := range y {
+			// At most 9*9 + 9 + 9 = 99, fits into uint8.
+			p := xd*yd + product[i+j] + carry
+			product[i+j] = p % 10
+			carry = p / 10
 		}
-		return false
-	case RoundCeiling:
-		if negative {
-			return false
+		for k := i + len(y); carry > 0; k++ {
+			s := product[k] + carry
+			product[k] = s % 10
+			carry = s / 10
 		}
-		return digit > 0 || nextDigit > 0
-	case RoundFloor:
-		if !negative {
-			return false
-		}
-		return digit > 0 || nextDigit > 0
-	default:
-		return false
 	}
+	return trimDigits(product)
 }
 
-// divideWithRemainder performs long division of a by b.
-func divideWithRemainder(a, b *BCD, targetScale int) (*BCD, *BCD) {
-	if b.IsZero() {
-		panic("division by zero")
+// divDigits returns quotient and remainder of x / y. Both results have
+// at least one digit. y must not be zero.
+func divDigits(x, y []uint8) ([]uint8, []uint8) {
+	x, y = trimDigits(x), trimDigits(y)
+	if len(y) == 0 {
+		panic("bcd: division by zero")
 	}
 
-	// Convert to integers by removing decimal points
-	// a has 'a.scale' decimal places, b has 'b.scale' decimal places
-	// We want the result to have 'targetScale' decimal places
-
-	// To get targetScale decimal places in the result, we need:
-	// (a * 10^(targetScale + b.scale)) / b
-	// This gives us targetScale decimal places after accounting for b's scale
-
-	dividend := a.Copy()
-	divisor := b.Copy()
-
-	// Add extra zeros to dividend to get desired precision
-	extraZeros := targetScale + b.scale
-	if extraZeros > 0 {
-		zeros := make([]uint8, extraZeros)
-		dividend.digits = append(zeros, dividend.digits...)
+	// Fast path for values fitting into uint64.
+	if len(x) <= maxUint64Digits && len(y) <= maxUint64Digits {
+		xv, yv := digitsToUint64(x), digitsToUint64(y)
+		return uint64ToDigits(xv / yv), uint64ToDigits(xv % yv)
 	}
 
-	// Now both are treated as integers
-	dividend.scale = 0
-	divisor.scale = 0
-
-	// Perform integer division
-	quotient, remainder := divideIntegers(dividend, divisor)
-
-	// Set the correct scale
-	quotient.scale = targetScale + a.scale
-
+	// Schoolbook long division from the most significant digit.
+	quotient := make([]uint8, len(x))
+	remainder := make([]uint8, 0, len(y)+1)
+	for i := len(x) - 1; i >= 0; i-- {
+		remainder = trimDigits(slices.Insert(remainder, 0, x[i]))
+		var q uint8
+		for compareDigits(remainder, y) >= 0 {
+			remainder = subDigits(remainder, y)
+			q++
+		}
+		quotient[i] = q
+	}
+	quotient = trimDigits(quotient)
+	if len(quotient) == 0 {
+		quotient = []uint8{0}
+	}
+	if len(remainder) == 0 {
+		remainder = []uint8{0}
+	}
 	return quotient, remainder
 }
 
-// divideIntegers performs integer division of two BCDs treated as integers
-func divideIntegers(a, b *BCD) (*BCD, *BCD) {
-	if len(b.digits) == 1 && b.digits[0] == 0 {
-		panic("division by zero")
+// digitsToUint64 converts at most maxUint64Digits digits to uint64.
+func digitsToUint64(digits []uint8) uint64 {
+	var v uint64
+	for i := len(digits) - 1; i >= 0; i-- {
+		v = v*10 + uint64(digits[i])
 	}
-
-	// Handle simple case where divisor is single digit
-	if len(b.digits) == 1 {
-		return divideBySmallInt(a, b.digits[0])
-	}
-
-	// For larger divisors, use long division
-	return longDivision(a, b)
+	return v
 }
 
-// divideBySmallInt divides by a single digit
-func divideBySmallInt(a *BCD, divisor uint8) (*BCD, *BCD) {
-	if divisor == 0 {
-		panic("division by zero")
+// uint64ToDigits converts an uint64 into digits.
+func uint64ToDigits(v uint64) []uint8 {
+	if v == 0 {
+		return []uint8{0}
 	}
-
-	quotientDigits := make([]uint8, len(a.digits))
-	remainder := uint16(0)
-
-	// Process from most significant digit
-	for i := len(a.digits) - 1; i >= 0; i-- {
-		dividend := remainder*10 + uint16(a.digits[i])
-		quotientDigits[i] = uint8(dividend / uint16(divisor))
-		remainder = dividend % uint16(divisor)
+	digits := make([]uint8, 0, 20)
+	for v > 0 {
+		digits = append(digits, uint8(v%10))
+		v /= 10
 	}
-
-	// Remove leading zeros from the most significant end (the end of the array)
-	// But keep at least one digit
-	for len(quotientDigits) > 1 && quotientDigits[len(quotientDigits)-1] == 0 {
-		quotientDigits = quotientDigits[:len(quotientDigits)-1]
-	}
-
-	return &BCD{digits: quotientDigits}, &BCD{digits: []uint8{uint8(remainder)}}
-}
-
-// longDivision performs long division for multi-digit divisors
-func longDivision(dividend, divisor *BCD) (*BCD, *BCD) {
-	if compareMagnitudes(dividend, divisor) < 0 {
-		return Zero(), dividend.Copy()
-	}
-
-	// Convert divisor to uint64 if possible for faster division
-	if len(divisor.digits) <= 15 { // Fits in uint64
-		divisorValue := uint64(0)
-		multiplier := uint64(1)
-		for i := range divisor.digits {
-			divisorValue += uint64(divisor.digits[i]) * multiplier
-			multiplier *= 10
-		}
-
-		// Convert dividend to uint64 if possible
-		if len(dividend.digits) <= 15 {
-			dividendValue := uint64(0)
-			multiplier = 1
-			for i := range dividend.digits {
-				dividendValue += uint64(dividend.digits[i]) * multiplier
-				multiplier *= 10
-			}
-
-			quotientValue := dividendValue / divisorValue
-			remainderValue := dividendValue % divisorValue
-
-			// Convert back to BCD
-			quotient := &BCD{digits: []uint8{0}}
-			if quotientValue > 0 {
-				var qdigits []uint8
-				for quotientValue > 0 {
-					qdigits = append(qdigits, uint8(quotientValue%10))
-					quotientValue /= 10
-				}
-				quotient.digits = qdigits
-			}
-
-			remainder := &BCD{digits: []uint8{0}}
-			if remainderValue > 0 {
-				var rdigits []uint8
-				for remainderValue > 0 {
-					rdigits = append(rdigits, uint8(remainderValue%10))
-					remainderValue /= 10
-				}
-				remainder.digits = rdigits
-			}
-
-			return quotient, remainder
-		}
-	}
-
-	// Fallback to digit-by-digit division for large numbers
-	// This is still slow but at least correct
-	quotientDigits := make([]uint8, 0)
-	remainder := dividend.Copy()
-
-	// Estimate quotient by repeated subtraction with multipliers
-	for compareMagnitudes(remainder, divisor) >= 0 {
-		// Find the largest multiplier where divisor * multiplier <= remainder
-		multiplier := uint8(1)
-		testProduct := divisor.Copy()
-
-		for multiplier < 9 {
-			nextProduct := multiplyByDigit(divisor, multiplier+1)
-			if compareMagnitudes(nextProduct, remainder) > 0 {
-				break
-			}
-			multiplier++
-			testProduct = nextProduct
-		}
-
-		// Subtract divisor * multiplier from remainder
-		remainder = subtractMagnitudes(remainder, testProduct)
-		quotientDigits = append([]uint8{multiplier}, quotientDigits...)
-	}
-
-	// Reverse quotient digits
-	for i, j := 0, len(quotientDigits)-1; i < j; i, j = i+1, j-1 {
-		quotientDigits[i], quotientDigits[j] = quotientDigits[j], quotientDigits[i]
-	}
-
-	if len(quotientDigits) == 0 {
-		quotientDigits = []uint8{0}
-	}
-
-	return &BCD{digits: quotientDigits}, remainder
-}
-
-// multiplyByDigit multiplies a BCD by a single digit
-func multiplyByDigit(b *BCD, digit uint8) *BCD {
-	if digit == 0 {
-		return Zero()
-	}
-
-	result := make([]uint8, len(b.digits)+1)
-	carry := uint8(0)
-
-	for i := range b.digits {
-		prod := b.digits[i]*digit + carry
-		result[i] = prod % 10
-		carry = prod / 10
-	}
-
-	if carry > 0 {
-		result[len(b.digits)] = carry
-	} else {
-		result = result[:len(b.digits)]
-	}
-
-	return &BCD{
-		digits: result,
-		scale:  b.scale,
-	}
+	return digits
 }

@@ -8,22 +8,29 @@
 package bcd
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"math/bits"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // Amount errors.
 var (
-	ErrUnknownCurrency  = fmt.Errorf("unknown currency code")
-	ErrCurrencyMismatch = fmt.Errorf("currency mismatch")
-	ErrInvalidAmount    = fmt.Errorf("invalid amount")
+	ErrUnknownCurrency  = errors.New("unknown currency code")
+	ErrCurrencyMismatch = errors.New("currency mismatch")
+	ErrInvalidAmount    = errors.New("invalid amount")
 )
 
 // CurrencyInfo contains information about a currency.
 type CurrencyInfo struct {
-	Code          string
+	Code string
+	// NumericCode is the ISO 4217 numeric code. It is empty for
+	// currencies without one, e.g. cryptocurrencies.
 	NumericCode   string
 	DecimalPlaces int
 	Symbol        string
@@ -65,10 +72,12 @@ var currencyData = map[string]CurrencyInfo{
 	"PHP": {"PHP", "608", 2, "₱", "Philippine Peso"},
 	"VND": {"VND", "704", 0, "₫", "Vietnamese Dong"},
 	"ILS": {"ILS", "376", 2, "₪", "Israeli Shekel"},
+	"KWD": {"KWD", "414", 3, "KD", "Kuwaiti Dinar"},
+	"BHD": {"BHD", "048", 3, "BD", "Bahraini Dinar"},
 
-	// Cryptocurrencies
-	"BTC": {"BTC", "XBT", 8, "₿", "Bitcoin"},
-	"ETH": {"ETH", "ETH", 8, "Ξ", "Ethereum"},
+	// Cryptocurrencies (not part of ISO 4217)
+	"BTC": {"BTC", "", 8, "₿", "Bitcoin"},
+	"ETH": {"ETH", "", 8, "Ξ", "Ethereum"},
 
 	// Precious metals
 	"XAU": {"XAU", "959", 2, "Au", "Gold (ounce)"},
@@ -77,728 +86,587 @@ var currencyData = map[string]CurrencyInfo{
 	"XPD": {"XPD", "964", 2, "Pd", "Palladium (ounce)"},
 }
 
-// Amount represents a monetary amount in a specific currency.
+// currencySymbols maps symbols to currency codes for ParseAmount.
+// Symbols shared by several currencies are mapped to the most common
+// one ("$" to USD, "¥" to JPY) or listed in ambiguousSymbols. The
+// list is sorted by descending length so that e.g. "HK$" is tried
+// before "$".
+var currencySymbols = func() []struct{ symbol, code string } {
+	symbols := []struct{ symbol, code string }{
+		{"$", "USD"}, {"US$", "USD"}, {"€", "EUR"}, {"£", "GBP"},
+		{"¥", "JPY"}, {"￥", "JPY"}, {"Fr.", "CHF"}, {"Fr", "CHF"},
+		{"C$", "CAD"}, {"A$", "AUD"}, {"NZ$", "NZD"}, {"₹", "INR"},
+		{"₩", "KRW"}, {"S$", "SGD"}, {"HK$", "HKD"}, {"zł", "PLN"},
+		{"Kč", "CZK"}, {"Ft", "HUF"}, {"₽", "RUB"}, {"₺", "TRY"},
+		{"R$", "BRL"}, {"Mex$", "MXN"}, {"R", "ZAR"}, {"د.إ", "AED"},
+		{"﷼", "SAR"}, {"฿", "THB"}, {"RM", "MYR"}, {"Rp", "IDR"},
+		{"₱", "PHP"}, {"₫", "VND"}, {"₪", "ILS"}, {"KD", "KWD"},
+		{"BD", "BHD"}, {"₿", "BTC"}, {"Ξ", "ETH"},
+	}
+	slices.SortStableFunc(symbols, func(a, b struct{ symbol, code string }) int {
+		return cmp.Compare(len(b.symbol), len(a.symbol))
+	})
+	return symbols
+}()
+
+// ambiguousSymbols are used by several currencies. Amounts using them
+// must be parsed with their ISO code.
+var ambiguousSymbols = []string{"kr"}
+
+// Patterns for ISO codes at the beginning or the end of an amount.
+var (
+	leadingCodePattern  = regexp.MustCompile(`(?i)^([a-z]{3})([^a-z].*)?$`)
+	trailingCodePattern = regexp.MustCompile(`(?i)^(.*[^a-z])?([a-z]{3})$`)
+)
+
+// lookupCurrency returns the information for a currency code.
+func lookupCurrency(code string) (CurrencyInfo, error) {
+	info, ok := currencyData[strings.ToUpper(strings.TrimSpace(code))]
+	if !ok {
+		return CurrencyInfo{}, fmt.Errorf("%w: %q", ErrUnknownCurrency, code)
+	}
+	return info, nil
+}
+
+// Amount represents a monetary amount in a specific currency. Its
+// value always has at most the currency's number of decimal places.
+// The zero value is an amount of 0 without currency.
 type Amount struct {
 	amount *BCD
 	info   CurrencyInfo
 }
 
-// NewAmount creates an Amount from any numeric type.
+// NewAmount creates an Amount from any numeric type supported by New,
+// a decimal string, or a BCD (*BCD or BCD). The value is rounded to the
+// currency's decimal places using RoundHalfEven or the mode set by
+// WithRounding.
 func NewAmount[T any](value T, code string, opts ...Option) (*Amount, error) {
-	code = strings.ToUpper(code)
-	info, ok := currencyData[code]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCurrency, code)
+	info, err := lookupCurrency(code)
+	if err != nil {
+		return nil, err
 	}
+	o := newOptions(info.DecimalPlaces, opts)
 
 	var amount *BCD
-	var err error
-
-	// Handle *BCD type specially
-	if v, ok := any(value).(*BCD); ok {
-		amount = v.Copy()
-	} else {
-		// For all other types, try to create BCD with currency's decimal places
-		currencyOpts := append([]Option{WithScale(info.DecimalPlaces)}, opts...)
-
-		// Use reflection to check if type can be handled by New
-		switch any(value).(type) {
-		case string, int, int8, int16, int32, int64,
-			uint, uint8, uint16, uint32, uint64,
-			float32, float64:
-			// These types are supported by New
-			amount, err = newFromAny(value, currencyOpts...)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrInvalidAmount, err)
-			}
-		default:
-			return nil, fmt.Errorf("%w: unsupported type %T", ErrInvalidAmount, value)
+	switch v := any(value).(type) {
+	case *BCD:
+		if v == nil {
+			return nil, fmt.Errorf("%w: nil BCD", ErrInvalidAmount)
+		}
+		amount = v
+	case BCD:
+		amount = &v
+	default:
+		amount, err = fromValue(value, o)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidAmount, err)
 		}
 	}
-
-	// Round to currency's decimal places
-	amount = amount.Round(info.DecimalPlaces, RoundHalfEven)
-
-	return &Amount{
-		amount: amount,
-		info:   info,
-	}, nil
+	return newAmount(amount, info, o.roundingMode), nil
 }
 
-// newFromAny is a helper that calls New with the correct type parameter
-func newFromAny(value any, opts ...Option) (*BCD, error) {
-	switch v := value.(type) {
-	case string:
-		return New(v, opts...)
-	case int:
-		return New(v, opts...)
-	case int8:
-		return New(v, opts...)
-	case int16:
-		return New(v, opts...)
-	case int32:
-		return New(v, opts...)
-	case int64:
-		return New(v, opts...)
-	case uint:
-		return New(v, opts...)
-	case uint8:
-		return New(v, opts...)
-	case uint16:
-		return New(v, opts...)
-	case uint32:
-		return New(v, opts...)
-	case uint64:
-		return New(v, opts...)
-	case float32:
-		return New(v, opts...)
-	case float64:
-		return New(v, opts...)
-	default:
-		return nil, fmt.Errorf("unsupported type: %T", value)
+// newAmount creates an Amount with the value rounded to the currency.
+func newAmount(amount *BCD, info CurrencyInfo, mode RoundingMode) *Amount {
+	return &Amount{
+		amount: amount.Round(info.DecimalPlaces, mode),
+		info:   info,
 	}
 }
 
 // MustNewAmount creates an Amount and panics on error.
 func MustNewAmount[T any](value T, code string, opts ...Option) *Amount {
-	c, err := NewAmount(value, code, opts...)
+	a, err := NewAmount(value, code, opts...)
 	if err != nil {
 		panic(fmt.Sprintf("bcd.MustNewAmount: %v", err))
 	}
-	return c
+	return a
 }
 
-// NewAmountMinor creates an Amount from minor units (cents, pence, etc.).
-// This function only accepts integer types.
+// IntegerType contains all types accepted as minor units.
 type IntegerType interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 |
 		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64
 }
 
+// NewAmountMinor creates an Amount from minor units (cents, pence, etc.).
 func NewAmountMinor[T IntegerType](minorUnits T, code string) (*Amount, error) {
-	code = strings.ToUpper(code)
-	info, ok := currencyData[code]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCurrency, code)
+	info, err := lookupCurrency(code)
+	if err != nil {
+		return nil, err
 	}
-
-	// Convert to int64 for processing
-	var units int64
-	switch v := any(minorUnits).(type) {
-	case int:
-		units = int64(v)
-	case int8:
-		units = int64(v)
-	case int16:
-		units = int64(v)
-	case int32:
-		units = int64(v)
-	case int64:
-		units = v
-	case uint:
-		if v > math.MaxInt64 {
-			return nil, ErrOverflow
-		}
-		units = int64(v)
-	case uint8:
-		units = int64(v)
-	case uint16:
-		units = int64(v)
-	case uint32:
-		units = int64(v)
-	case uint64:
-		if v > math.MaxInt64 {
-			return nil, ErrOverflow
-		}
-		units = int64(v)
+	units, err := fromValue(minorUnits, options{})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidAmount, err)
 	}
-
-	amount := fromInt64(units)
-
-	// Convert from minor units to major units
-	if info.DecimalPlaces > 0 {
-		divisor := fromInt64(1)
-		for range info.DecimalPlaces {
-			divisor = divisor.Mul(fromInt64(10))
-		}
-		var err error
-		amount, err = amount.Div(divisor, info.DecimalPlaces, RoundHalfEven)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return &Amount{
-		amount: amount,
+		amount: units.shift(-info.DecimalPlaces),
 		info:   info,
 	}, nil
 }
 
 // MustNewAmountMinor creates an Amount from minor units and panics on error.
 func MustNewAmountMinor[T IntegerType](minorUnits T, code string) *Amount {
-	c, err := NewAmountMinor(minorUnits, code)
+	a, err := NewAmountMinor(minorUnits, code)
 	if err != nil {
 		panic(fmt.Sprintf("bcd.MustNewAmountMinor: %v", err))
 	}
-	return c
+	return a
 }
 
-// ParseAmount parses a formatted currency string.
+// ParseAmount parses a formatted currency string. The currency is
+// identified by an ISO code at the beginning or end ("USD 1,234.56",
+// "1.234,56 EUR") or by a symbol before or after the number ("$5",
+// "5 €"). Negative amounts use a leading minus ("-$5", "$-5") or the
+// accounting format ("($5.00)").
+//
+// Symbols shared by several currencies resolve to the most common one,
+// "$" to USD and "¥" to JPY. The symbol "kr" is rejected as ambiguous,
+// use the ISO code instead.
+//
+// Spaces, apostrophes and underscores are accepted as thousands
+// separators. If both "." and "," are present, the last one is the
+// decimal separator. Several occurrences of only one of them are
+// thousands separators. A single "," followed by exactly three digits
+// is a thousands separator, otherwise a decimal one. A single "." is
+// always the decimal separator.
 func ParseAmount(s string) (*Amount, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, ErrInvalidAmount
-	}
+	str := strings.TrimSpace(s)
 
-	// Regular expressions for different formats
-	// Use slice of structs to ensure deterministic order
-	symbolPatterns := []struct {
-		code    string
-		pattern string
-	}{
-		{"USD", `^\$`},
-		{"EUR", `^€`},
-		{"GBP", `^£`},
-		{"JPY", `^¥|^￥`}, // Check JPY before CNY for deterministic behavior
-		{"INR", `^₹`},
-		{"KRW", `^₩`},
-		{"BTC", `^₿`},
-		{"CHF", `^Fr\.?`},
-		{"SEK", `^kr`},
-		{"NOK", `^kr`},
-		{"DKK", `^kr`},
-		{"CNY", `^¥|^￥`}, // CNY after JPY
-	}
-
-	// Try to identify currency by symbol
-	var identifiedCode string
-	var amountStr string
-
-	for _, sp := range symbolPatterns {
-		re := regexp.MustCompile(sp.pattern)
-		if re.MatchString(s) {
-			identifiedCode = sp.code
-			amountStr = re.ReplaceAllString(s, "")
-			break
-		}
-	}
-
-	// If no symbol found, try to find currency code
-	if identifiedCode == "" {
-		// Check for 3-letter currency code at the beginning or end
-		codePattern := regexp.MustCompile(`^([A-Z]{3})\s*(.+)$|^(.+?)\s*([A-Z]{3})$`)
-		matches := codePattern.FindStringSubmatch(s)
-
-		if len(matches) > 0 {
-			if matches[1] != "" {
-				identifiedCode = matches[1]
-				amountStr = matches[2]
-			} else if matches[4] != "" {
-				identifiedCode = matches[4]
-				amountStr = matches[3]
-			}
-		}
-	}
-
-	if identifiedCode == "" {
-		// Check for accounting format with parentheses
-		if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-			// Try to extract currency from within parentheses
-			inner := strings.TrimPrefix(s, "(")
-			inner = strings.TrimSuffix(inner, ")")
-
-			// Check if it starts with a common symbol
-			if strings.HasPrefix(inner, "$") {
-				identifiedCode = "USD"
-				amountStr = strings.TrimPrefix(inner, "$")
-				// Mark as negative (will be handled below)
-			} else {
-				return nil, fmt.Errorf("%w: cannot identify currency", ErrInvalidAmount)
-			}
-		} else if strings.HasPrefix(s, "$") {
-			// Default to USD if no currency identified and starts with $
-			identifiedCode = "USD"
-			amountStr = strings.TrimPrefix(s, "$")
-		} else {
-			return nil, fmt.Errorf("%w: cannot identify currency", ErrInvalidAmount)
-		}
-	}
-
-	// Clean up amount string
-	amountStr = strings.TrimSpace(amountStr)
-
-	// Handle negative amounts in parentheses (accounting format)
-	// Also check if the original string had parentheses
-	negative := strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")
-	if strings.HasPrefix(amountStr, "(") && strings.HasSuffix(amountStr, ")") {
+	negative := false
+	if strings.HasPrefix(str, "(") && strings.HasSuffix(str, ")") {
 		negative = true
-		amountStr = strings.TrimPrefix(amountStr, "(")
-		amountStr = strings.TrimSuffix(amountStr, ")")
+		str = strings.TrimSpace(str[1 : len(str)-1])
+	}
+	if rest, ok := strings.CutPrefix(str, "-"); ok {
+		if negative {
+			return nil, fmt.Errorf("%w: %q has two signs", ErrInvalidAmount, s)
+		}
+		negative = true
+		str = strings.TrimSpace(rest)
 	}
 
-	// Determine format and handle separators
-	if strings.Contains(amountStr, ".") && strings.Contains(amountStr, ",") {
-		// Both present, determine which is decimal separator
-		lastDot := strings.LastIndex(amountStr, ".")
-		lastComma := strings.LastIndex(amountStr, ",")
-
-		if lastComma > lastDot {
-			// Comma is decimal separator (European format)
-			// Remove dots (thousand separators) and convert comma to dot
-			amountStr = strings.ReplaceAll(amountStr, ".", "")
-			amountStr = strings.Replace(amountStr, ",", ".", 1)
-		} else {
-			// Dot is decimal separator (US format)
-			// Remove commas (thousand separators)
-			amountStr = strings.ReplaceAll(amountStr, ",", "")
-		}
-	} else if strings.Count(amountStr, ",") == 1 && !strings.Contains(amountStr, ".") {
-		// Only comma present, check if it's decimal separator
-		lastComma := strings.LastIndex(amountStr, ",")
-		if lastComma > 0 && len(amountStr)-lastComma-1 <= 2 {
-			// Comma is likely decimal separator (e.g., "1234,56")
-			amountStr = strings.Replace(amountStr, ",", ".", 1)
-		} else {
-			// Comma is thousand separator (e.g., "1,234")
-			amountStr = strings.ReplaceAll(amountStr, ",", "")
-		}
-	} else {
-		// Remove thousand separators
-		amountStr = strings.ReplaceAll(amountStr, ",", "")
-		amountStr = strings.ReplaceAll(amountStr, "'", "")
-		amountStr = strings.ReplaceAll(amountStr, " ", "")
-	}
-
-	// Parse the amount
-	amount, err := parseString(amountStr)
+	info, number, err := splitCurrency(str)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidAmount, err)
+		return nil, fmt.Errorf("%w: %q: %w", ErrInvalidAmount, s, err)
 	}
-
+	amount, err := parseLocalizedNumber(number)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %q: %w", ErrInvalidAmount, s, err)
+	}
 	if negative {
+		if amount.IsNegative() {
+			return nil, fmt.Errorf("%w: %q has two signs", ErrInvalidAmount, s)
+		}
 		amount = amount.Neg()
 	}
+	return newAmount(amount, info, RoundHalfEven), nil
+}
 
-	// Create currency with identified code
-	return NewAmount(amount, identifiedCode)
+// splitCurrency identifies the currency of str and returns it
+// together with the remaining number.
+func splitCurrency(str string) (CurrencyInfo, string, error) {
+	// ISO code at the beginning or the end. A code may be accompanied
+	// by the currency's own symbol, e.g. "$5.00 USD".
+	if m := leadingCodePattern.FindStringSubmatch(str); m != nil {
+		if info, err := lookupCurrency(m[1]); err == nil {
+			return info, stripSymbol(m[2], info.Symbol), nil
+		}
+	}
+	if m := trailingCodePattern.FindStringSubmatch(str); m != nil {
+		if info, err := lookupCurrency(m[2]); err == nil {
+			return info, stripSymbol(m[1], info.Symbol), nil
+		}
+	}
+
+	// Symbol before or after the number.
+	for _, symbol := range ambiguousSymbols {
+		if strings.HasPrefix(str, symbol) || strings.HasSuffix(str, symbol) {
+			return CurrencyInfo{}, "", fmt.Errorf("ambiguous currency symbol %q, use an ISO code", symbol)
+		}
+	}
+	for _, cs := range currencySymbols {
+		number, found := strings.CutPrefix(str, cs.symbol)
+		if !found {
+			number, found = strings.CutSuffix(str, cs.symbol)
+		}
+		if found {
+			info, err := lookupCurrency(cs.code)
+			return info, number, err
+		}
+	}
+	return CurrencyInfo{}, "", errors.New("cannot identify currency")
+}
+
+// stripSymbol removes symbol from the beginning or end of number.
+func stripSymbol(number, symbol string) string {
+	number = strings.TrimSpace(number)
+	if rest, ok := strings.CutPrefix(number, symbol); ok {
+		return rest
+	}
+	if rest, ok := strings.CutSuffix(number, symbol); ok {
+		return rest
+	}
+	return number
+}
+
+// parseLocalizedNumber parses a number with thousands and decimal
+// separators as described at ParseAmount.
+func parseLocalizedNumber(s string) (*BCD, error) {
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', ' ', ' ', '\'', '’', '_':
+			return -1
+		}
+		return r
+	}, s)
+
+	dots, commas := strings.Count(s, "."), strings.Count(s, ",")
+	switch {
+	case dots > 0 && commas > 0:
+		decimalSep, thousandsSep := ".", ","
+		if strings.LastIndex(s, ",") > strings.LastIndex(s, ".") {
+			decimalSep, thousandsSep = ",", "."
+		}
+		if strings.Count(s, decimalSep) > 1 {
+			return nil, fmt.Errorf("%w: %q has several decimal separators", ErrInvalidFormat, s)
+		}
+		s = strings.ReplaceAll(s, thousandsSep, "")
+		s = strings.Replace(s, decimalSep, ".", 1)
+	case dots > 1:
+		s = strings.ReplaceAll(s, ".", "")
+	case commas > 1:
+		s = strings.ReplaceAll(s, ",", "")
+	case commas == 1:
+		intPart, fracPart, _ := strings.Cut(s, ",")
+		if len(fracPart) == 3 && strings.Trim(intPart, "+-0") != "" {
+			s = intPart + fracPart
+		} else {
+			s = intPart + "." + fracPart
+		}
+	}
+	return parseString(s)
+}
+
+// value returns the amount's value, zero for the zero Amount.
+func (a *Amount) value() *BCD {
+	if a.amount == nil {
+		return Zero()
+	}
+	return a.amount
 }
 
 // Amount returns the BCD amount.
-func (c *Amount) Amount() *BCD {
-	return c.amount.Copy()
+func (a *Amount) Amount() *BCD {
+	return a.value().Copy()
 }
 
 // Code returns the ISO 4217 currency code.
-func (c *Amount) Code() string {
-	return c.info.Code
+func (a *Amount) Code() string {
+	return a.info.Code
 }
 
 // Symbol returns the currency symbol.
-func (c *Amount) Symbol() string {
-	return c.info.Symbol
+func (a *Amount) Symbol() string {
+	return a.info.Symbol
 }
 
 // Name returns the currency name.
-func (c *Amount) Name() string {
-	return c.info.Name
+func (a *Amount) Name() string {
+	return a.info.Name
 }
 
 // DecimalPlaces returns the number of decimal places for the currency.
-func (c *Amount) DecimalPlaces() int {
-	return c.info.DecimalPlaces
+func (a *Amount) DecimalPlaces() int {
+	return a.info.DecimalPlaces
 }
 
-// String returns the default string representation with symbol.
-func (c *Amount) String() string {
-	return c.Format(true, false)
+// String returns the default string representation with symbol,
+// e.g. "-$1234.50".
+func (a *Amount) String() string {
+	return a.Format(true, false)
 }
 
-// Format formats the currency with various options.
-func Format(c *Amount, includeSymbol, includeCode bool) string {
+// Format formats the amount with the currency's decimal places,
+// optionally prefixed by the symbol and followed by the code,
+// e.g. "-$1234.50 USD".
+func (a *Amount) Format(includeSymbol, includeCode bool) string {
+	return a.format("", ".", includeSymbol, includeCode)
+}
+
+// FormatWithSeparators formats the amount like Format but with the
+// given thousands and decimal separators, e.g. "1.234,50" for
+// FormatWithSeparators(".", ",", false, false).
+func (a *Amount) FormatWithSeparators(thousandsSep, decimalSep string, includeSymbol, includeCode bool) string {
+	return a.format(thousandsSep, decimalSep, includeSymbol, includeCode)
+}
+
+// format implements Format and FormatWithSeparators.
+func (a *Amount) format(thousandsSep, decimalSep string, includeSymbol, includeCode bool) string {
+	value := a.value()
+	intPart, fracPart := value.fixedParts(a.info.DecimalPlaces, RoundHalfEven)
+
 	var sb strings.Builder
-
-	// Handle negative amounts
-	isNegative := c.amount.IsNegative()
-	absAmount := c.amount.Abs()
-
-	if isNegative {
+	if value.IsNegative() {
 		sb.WriteByte('-')
 	}
-
-	// Add symbol if requested
 	if includeSymbol {
-		sb.WriteString(c.info.Symbol)
+		sb.WriteString(a.info.Symbol)
 	}
-
-	// Format the amount
-	amountStr := absAmount.String()
-
-	// Handle currencies with no decimal places
-	if c.info.DecimalPlaces == 0 {
-		// Remove decimal point if present
-		if idx := strings.Index(amountStr, "."); idx >= 0 {
-			amountStr = amountStr[:idx]
-		}
-	} else {
-		// Ensure correct decimal places
-		if idx := strings.Index(amountStr, "."); idx >= 0 {
-			decimalPart := amountStr[idx+1:]
-			if len(decimalPart) < c.info.DecimalPlaces {
-				// Pad with zeros
-				amountStr += strings.Repeat("0", c.info.DecimalPlaces-len(decimalPart))
-			}
-		} else {
-			// No decimal point, add it
-			amountStr += "." + strings.Repeat("0", c.info.DecimalPlaces)
-		}
+	sb.WriteString(groupThousands(intPart, thousandsSep))
+	if fracPart != "" {
+		sb.WriteString(decimalSep)
+		sb.WriteString(fracPart)
 	}
-
-	sb.WriteString(amountStr)
-
-	// Add code if requested
 	if includeCode {
 		sb.WriteByte(' ')
-		sb.WriteString(c.info.Code)
+		sb.WriteString(a.info.Code)
 	}
-
 	return sb.String()
 }
 
-// Format formats the currency with various options.
-func (c *Amount) Format(includeSymbol, includeCode bool) string {
-	return Format(c, includeSymbol, includeCode)
-}
-
-// FormatWithSeparators formats the currency with custom separators.
-func (c *Amount) FormatWithSeparators(separator string, includeSymbol, includeCode bool) string {
+// groupThousands inserts sep between groups of three digits.
+func groupThousands(digits, sep string) string {
+	if sep == "" || len(digits) <= 3 {
+		return digits
+	}
 	var sb strings.Builder
-
-	// Handle negative amounts
-	isNegative := c.amount.IsNegative()
-	absAmount := c.amount.Abs()
-
-	if isNegative {
-		sb.WriteByte('-')
+	head := len(digits) % 3
+	if head == 0 {
+		head = 3
 	}
-
-	// Add symbol if requested
-	if includeSymbol {
-		sb.WriteString(c.info.Symbol)
+	sb.WriteString(digits[:head])
+	for i := head; i < len(digits); i += 3 {
+		sb.WriteString(sep)
+		sb.WriteString(digits[i : i+3])
 	}
-
-	// Format the amount
-	amountStr := absAmount.String()
-
-	// Split into integer and decimal parts
-	parts := strings.Split(amountStr, ".")
-	integerPart := parts[0]
-
-	// Add thousand separators to integer part
-	if len(integerPart) > 3 {
-		var result []string
-		chars := []rune(integerPart)
-
-		for i := len(chars); i > 0; i -= 3 {
-			start := i - 3
-			if start < 0 {
-				start = 0
-			}
-			result = append([]string{string(chars[start:i])}, result...)
-		}
-
-		integerPart = strings.Join(result, separator)
-	}
-
-	sb.WriteString(integerPart)
-
-	// Add decimal part if currency has decimal places
-	if c.info.DecimalPlaces > 0 {
-		sb.WriteByte('.')
-
-		if len(parts) > 1 {
-			decimalPart := parts[1]
-			// Ensure correct decimal places
-			if len(decimalPart) < c.info.DecimalPlaces {
-				decimalPart += strings.Repeat("0", c.info.DecimalPlaces-len(decimalPart))
-			} else if len(decimalPart) > c.info.DecimalPlaces {
-				decimalPart = decimalPart[:c.info.DecimalPlaces]
-			}
-			sb.WriteString(decimalPart)
-		} else {
-			sb.WriteString(strings.Repeat("0", c.info.DecimalPlaces))
-		}
-	}
-
-	// Add code if requested
-	if includeCode {
-		sb.WriteByte(' ')
-		sb.WriteString(c.info.Code)
-	}
-
 	return sb.String()
 }
 
-// ToMinorUnits converts the currency to its minor units (e.g., cents).
-func (c *Amount) ToMinorUnits() (int64, error) {
-	if c.info.DecimalPlaces == 0 {
-		return c.amount.ToInt64()
-	}
+// ToMinorUnits converts the amount to its minor units (e.g., cents).
+// It returns ErrOverflow if the result doesn't fit into an int64.
+func (a *Amount) ToMinorUnits() (int64, error) {
+	return a.value().shift(a.info.DecimalPlaces).ToInt64()
+}
 
-	// Multiply by 10^decimalPlaces
-	multiplier := fromInt64(1)
-	for range c.info.DecimalPlaces {
-		multiplier = multiplier.Mul(fromInt64(10))
+// MarshalText implements encoding.TextMarshaler using the format
+// "-1234.50 USD", which ParseAmount reads back.
+func (a *Amount) MarshalText() ([]byte, error) {
+	if a.info.Code == "" {
+		return nil, fmt.Errorf("%w: amount without currency", ErrUnknownCurrency)
 	}
+	return []byte(a.Format(false, true)), nil
+}
 
-	minorAmount := c.amount.Mul(multiplier)
-	return minorAmount.ToInt64()
+// UnmarshalText implements encoding.TextUnmarshaler using ParseAmount.
+func (a *Amount) UnmarshalText(text []byte) error {
+	v, err := ParseAmount(string(text))
+	if err != nil {
+		return err
+	}
+	*a = *v
+	return nil
 }
 
 // Arithmetic operations
 
-// Add adds two currency values of the same currency.
-func (c *Amount) Add(other *Amount) (*Amount, error) {
-	if c.info.Code != other.info.Code {
-		return nil, fmt.Errorf("%w: %s != %s", ErrCurrencyMismatch, c.info.Code, other.info.Code)
+// checkCurrency returns ErrCurrencyMismatch if the currencies differ.
+func (a *Amount) checkCurrency(other *Amount) error {
+	if a.info.Code != other.info.Code {
+		return fmt.Errorf("%w: %s != %s", ErrCurrencyMismatch, a.info.Code, other.info.Code)
 	}
-
-	return &Amount{
-		amount: c.amount.Add(other.amount),
-		info:   c.info,
-	}, nil
+	return nil
 }
 
-// Sub subtracts two currency amounts of the same currency.
-func (c *Amount) Sub(other *Amount) (*Amount, error) {
-	if c.info.Code != other.info.Code {
-		return nil, fmt.Errorf("%w: %s != %s", ErrCurrencyMismatch, c.info.Code, other.info.Code)
+// Add adds two amounts of the same currency.
+func (a *Amount) Add(other *Amount) (*Amount, error) {
+	if err := a.checkCurrency(other); err != nil {
+		return nil, err
 	}
-
-	return &Amount{
-		amount: c.amount.Sub(other.amount),
-		info:   c.info,
-	}, nil
+	return &Amount{amount: a.value().Add(other.value()), info: a.info}, nil
 }
 
-// Mul multiplies currency by a BCD factor.
-func (c *Amount) Mul(factor *BCD) *Amount {
-	result := c.amount.Mul(factor)
-	// Round to currency's decimal places
-	result = result.Round(c.info.DecimalPlaces, RoundHalfEven)
-
-	return &Amount{
-		amount: result,
-		info:   c.info,
+// Sub subtracts two amounts of the same currency.
+func (a *Amount) Sub(other *Amount) (*Amount, error) {
+	if err := a.checkCurrency(other); err != nil {
+		return nil, err
 	}
+	return &Amount{amount: a.value().Sub(other.value()), info: a.info}, nil
 }
 
-// MulInt64 multiplies the currency by an integer.
-func (c *Amount) MulInt64(n int64) *Amount {
-	return c.Mul(fromInt64(n))
+// Mul multiplies the amount by a factor, rounding the result to the
+// currency's decimal places with RoundHalfEven.
+func (a *Amount) Mul(factor *BCD) *Amount {
+	return newAmount(a.value().Mul(factor), a.info, RoundHalfEven)
 }
 
-// MulFloat64 multiplies currency by a float.
-func (c *Amount) MulFloat64(f float64) (*Amount, error) {
-	factor, err := New(f, WithScale(4)) // Use 4 decimal places for factors
+// MulInt64 multiplies the amount by an integer.
+func (a *Amount) MulInt64(n int64) *Amount {
+	return a.Mul(fromInt64(n))
+}
+
+// MulFloat64 multiplies the amount by a float. The factor is used with
+// its shortest exact decimal representation, e.g. 1.23456.
+func (a *Amount) MulFloat64(f float64) (*Amount, error) {
+	factor, err := fromFloat(f, 64, -1, RoundHalfEven)
 	if err != nil {
 		return nil, err
 	}
-	return c.Mul(factor), nil
+	return a.Mul(factor), nil
 }
 
-// Div divides currency by a BCD divisor.
-func (c *Amount) Div(divisor *BCD) (*Amount, error) {
-	if divisor.IsZero() {
-		return nil, ErrDivisionByZero
-	}
-
-	// Perform division with extra precision
-	result, err := c.amount.Div(divisor, c.info.DecimalPlaces+2, RoundHalfEven)
+// Div divides the amount by a divisor, rounding the result once to the
+// currency's decimal places with RoundHalfEven.
+func (a *Amount) Div(divisor *BCD) (*Amount, error) {
+	result, err := a.value().Div(divisor, a.info.DecimalPlaces, RoundHalfEven)
 	if err != nil {
 		return nil, err
 	}
-
-	// Round to currency's decimal places
-	result = result.Round(c.info.DecimalPlaces, RoundHalfEven)
-
-	return &Amount{
-		amount: result,
-		info:   c.info,
-	}, nil
+	return &Amount{amount: result, info: a.info}, nil
 }
 
-// DivInt64 divides the currency by an integer.
-func (c *Amount) DivInt64(n int64) (*Amount, error) {
-	return c.Div(fromInt64(n))
+// DivInt64 divides the amount by an integer.
+func (a *Amount) DivInt64(n int64) (*Amount, error) {
+	return a.Div(fromInt64(n))
 }
 
-// DivFloat64 divides currency by a float.
-func (c *Amount) DivFloat64(f float64) (*Amount, error) {
-	divisor, err := New(f, WithScale(4))
+// DivFloat64 divides the amount by a float. The divisor is used with
+// its shortest exact decimal representation.
+func (a *Amount) DivFloat64(f float64) (*Amount, error) {
+	divisor, err := fromFloat(f, 64, -1, RoundHalfEven)
 	if err != nil {
 		return nil, err
 	}
-	return c.Div(divisor)
+	return a.Div(divisor)
 }
 
-// Allocate distributes the currency amount according to the given ratios.
-// The sum of the allocated amounts equals the original amount (no pennies lost).
-func (c *Amount) Allocate(ratios []int) ([]*Amount, error) {
+// Allocate distributes the amount according to the given ratios. The
+// sum of the allocated amounts equals the original amount (no pennies
+// lost). Minor units left over after the proportional distribution go
+// to the parts with the largest remainders, ties to the earlier part.
+func (a *Amount) Allocate(ratios []int) ([]*Amount, error) {
 	if len(ratios) == 0 {
 		return nil, fmt.Errorf("%w: no ratios provided", ErrInvalidAmount)
 	}
-
-	// Calculate total ratio
-	totalRatio := 0
+	var total uint64
 	for _, ratio := range ratios {
 		if ratio < 0 {
 			return nil, fmt.Errorf("%w: negative ratio", ErrInvalidAmount)
 		}
-		totalRatio += ratio
+		if total > math.MaxUint64-uint64(ratio) {
+			return nil, fmt.Errorf("%w: sum of ratios", ErrOverflow)
+		}
+		total += uint64(ratio)
 	}
-
-	if totalRatio == 0 {
+	if total == 0 {
 		return nil, fmt.Errorf("%w: total ratio is zero", ErrInvalidAmount)
 	}
 
-	// Convert to minor units for precise allocation
-	minorUnits, err := c.ToMinorUnits()
+	minorUnits, err := a.ToMinorUnits()
 	if err != nil {
 		return nil, err
 	}
+	negative := minorUnits < 0
+	units := uint64(minorUnits)
+	if negative {
+		units = -units
+	}
 
-	// Allocate based on ratios
-	allocated := make([]int64, len(ratios))
-	allocatedSum := int64(0)
-
+	// units * ratio / total with 128 bit intermediates. The quotient
+	// fits into 64 bits because ratio <= total.
+	shares := make([]uint64, len(ratios))
+	remainders := make([]uint64, len(ratios))
+	var allocated uint64
 	for i, ratio := range ratios {
-		share := (minorUnits * int64(ratio)) / int64(totalRatio)
-		allocated[i] = share
-		allocatedSum += share
+		hi, lo := bits.Mul64(units, uint64(ratio))
+		shares[i], remainders[i] = bits.Div64(hi, lo, total)
+		allocated += shares[i]
 	}
 
-	// Distribute remainder
-	remainder := minorUnits - allocatedSum
-
-	// Distribute remainder to largest shares first
-	if remainder != 0 {
-		// Create index array for sorting
-		indices := make([]int, len(ratios))
-		for i := range indices {
-			indices[i] = i
-		}
-
-		// Sort indices by ratio (descending)
-		for i := 0; i < len(indices)-1; i++ {
-			for j := i + 1; j < len(indices); j++ {
-				if ratios[indices[j]] > ratios[indices[i]] {
-					indices[i], indices[j] = indices[j], indices[i]
-				}
-			}
-		}
-
-		// Distribute remainder
-		direction := int64(1)
-		if remainder < 0 {
-			direction = -1
-			remainder = -remainder
-		}
-
-		for i := 0; i < int(remainder); i++ {
-			idx := indices[i%len(indices)]
-			allocated[idx] += direction
-		}
+	// Less than len(ratios) units are left over.
+	order := make([]int, len(ratios))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(x, y int) int {
+		return cmp.Compare(remainders[y], remainders[x])
+	})
+	for _, i := range order[:units-allocated] {
+		shares[i]++
 	}
 
-	// Convert back to currency
-	result := make([]*Amount, len(allocated))
-	for i, minorAmount := range allocated {
-		result[i], err = NewAmountMinor(minorAmount, c.info.Code)
-		if err != nil {
-			return nil, err
+	result := make([]*Amount, len(shares))
+	for i, share := range shares {
+		v := fromUint64(share).shift(-a.info.DecimalPlaces)
+		if negative {
+			v = v.Neg()
 		}
+		result[i] = &Amount{amount: v, info: a.info}
 	}
-
 	return result, nil
 }
 
-// Split divides the currency amount evenly among n parts.
-func (c *Amount) Split(n int) ([]*Amount, error) {
+// Split divides the amount evenly among n parts.
+func (a *Amount) Split(n int) ([]*Amount, error) {
 	if n <= 0 {
 		return nil, fmt.Errorf("%w: invalid split count", ErrInvalidAmount)
 	}
-
-	// Create equal ratios
 	ratios := make([]int, n)
 	for i := range ratios {
 		ratios[i] = 1
 	}
-
-	return c.Allocate(ratios)
+	return a.Allocate(ratios)
 }
 
 // Comparison operations
 
-// IsZero returns true if the currency amount is zero.
-func (c *Amount) IsZero() bool {
-	return c.amount.IsZero()
+// IsZero returns true if the amount is zero.
+func (a *Amount) IsZero() bool {
+	return a.value().IsZero()
 }
 
-// IsNegative returns true if the currency amount is negative.
-func (c *Amount) IsNegative() bool {
-	return c.amount.IsNegative()
+// IsNegative returns true if the amount is negative.
+func (a *Amount) IsNegative() bool {
+	return a.value().IsNegative()
 }
 
-// IsPositive returns true if the currency amount is positive.
-func (c *Amount) IsPositive() bool {
-	return c.amount.IsPositive()
+// IsPositive returns true if the amount is positive.
+func (a *Amount) IsPositive() bool {
+	return a.value().IsPositive()
 }
 
-// Abs returns the absolute value of the currency.
-func (c *Amount) Abs() *Amount {
-	return &Amount{
-		amount: c.amount.Abs(),
-		info:   c.info,
+// Abs returns the absolute value of the amount.
+func (a *Amount) Abs() *Amount {
+	return &Amount{amount: a.value().Abs(), info: a.info}
+}
+
+// Neg returns the negation of the amount.
+func (a *Amount) Neg() *Amount {
+	return &Amount{amount: a.value().Neg(), info: a.info}
+}
+
+// Cmp compares two amounts of the same currency.
+// Returns -1 if a < other, 0 if a == other, 1 if a > other.
+func (a *Amount) Cmp(other *Amount) (int, error) {
+	if err := a.checkCurrency(other); err != nil {
+		return 0, err
 	}
+	return a.value().Cmp(other.value()), nil
 }
 
-// Neg returns the negation of the currency.
-func (c *Amount) Neg() *Amount {
-	return &Amount{
-		amount: c.amount.Neg(),
-		info:   c.info,
-	}
-}
-
-// Cmp compares two currency values.
-// Returns -1 if c < other, 0 if c == other, 1 if c > other.
-func (c *Amount) Cmp(other *Amount) (int, error) {
-	if c.info.Code != other.info.Code {
-		return 0, fmt.Errorf("%w: %s != %s", ErrCurrencyMismatch, c.info.Code, other.info.Code)
-	}
-	return c.amount.Cmp(other.amount), nil
-}
-
-// Equal returns true if both currency amounts are equal.
+// Equal returns true if both amounts are equal.
 // Returns false if currencies don't match.
-func (c *Amount) Equal(other *Amount) bool {
-	if c.info.Code != other.info.Code {
-		return false
-	}
-	return c.amount.Equal(other.amount)
+func (a *Amount) Equal(other *Amount) bool {
+	return a.info.Code == other.info.Code && a.value().Equal(other.value())
 }
 
 // GetCurrencyInfo returns the CurrencyInfo for the given code.
 func GetCurrencyInfo(code string) (CurrencyInfo, bool) {
-	info, ok := currencyData[strings.ToUpper(code)]
-	return info, ok
+	info, err := lookupCurrency(code)
+	return info, err == nil
 }
 
-// SupportedCurrencies returns a list of all supported currency codes.
+// SupportedCurrencies returns the sorted list of all supported
+// currency codes.
 func SupportedCurrencies() []string {
-	codes := make([]string, 0, len(currencyData))
-	for code := range currencyData {
-		codes = append(codes, code)
-	}
-	return codes
+	return slices.Sorted(maps.Keys(currencyData))
 }
